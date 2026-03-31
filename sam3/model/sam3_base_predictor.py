@@ -52,6 +52,7 @@ class Sam3BasePredictor:
                 session_id=request["session_id"],
                 frame_idx=request["frame_index"],
                 text=request.get("text", None),
+                mask=request.get("mask", None),
                 points=request.get("points", None),
                 point_labels=request.get("point_labels", None),
                 clear_old_points=request.get("clear_old_points", True),
@@ -135,6 +136,7 @@ class Sam3BasePredictor:
         session_id: str,
         frame_idx: int,
         text: Optional[str] = None,
+        mask=None,
         points=None,
         point_labels=None,
         clear_old_points: bool = True,
@@ -150,6 +152,8 @@ class Sam3BasePredictor:
         self._extend_expiration_time(session)
 
         # Convert lists to tensors if needed
+        if mask is not None and not isinstance(mask, torch.Tensor):
+            mask = torch.tensor(mask, dtype=torch.float32)
         if points is not None and not isinstance(points, torch.Tensor):
             points = torch.tensor(points, dtype=torch.float32)
         if point_labels is not None and not isinstance(point_labels, torch.Tensor):
@@ -165,6 +169,7 @@ class Sam3BasePredictor:
             inference_state=inference_state,
             frame_idx=frame_idx,
             text_str=text,
+            mask=mask,
             points=points,
             point_labels=point_labels,
             clear_old_points=clear_old_points,
