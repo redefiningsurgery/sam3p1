@@ -160,6 +160,8 @@ response = video_predictor.handle_request(
 output = response["outputs"]
 ```
 
+For low-latency streaming setups, see [`STREAMING_README.md`](STREAMING_README.md).
+
 ## Examples
 
 The `examples` directory contains notebooks demonstrating how to use SAM3 with

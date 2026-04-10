@@ -1241,11 +1241,11 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
     def _build_sam2_output(
         self, inference_state, frame_idx, refined_obj_id_to_mask=None
     ):
-        if not frame_idx in inference_state["cached_frame_outputs"]:
-            return {}
-
-        cached_outputs = inference_state["cached_frame_outputs"][frame_idx]
-        obj_id_to_mask = cached_outputs.copy()
+        if frame_idx in inference_state["cached_frame_outputs"]:
+            cached_outputs = inference_state["cached_frame_outputs"][frame_idx]
+            obj_id_to_mask = cached_outputs.copy()
+        else:
+            obj_id_to_mask = {}
 
         # Update with refined masks if provided
         if refined_obj_id_to_mask is not None:
@@ -1657,6 +1657,7 @@ class Sam3MultiplexTracking(Sam3MultiplexBase):
         inference_state,
         frame_idx,
         text_str=None,
+        mask=None,
         clear_old_points=True,
         points=None,
         point_labels=None,
@@ -2688,6 +2689,7 @@ class Sam3MultiplexTrackingWithInteractivity(Sam3MultiplexTracking):
         inference_state,
         frame_idx,
         text_str=None,
+        mask=None,
         clear_old_points=True,
         points=None,
         point_labels=None,
@@ -2698,7 +2700,20 @@ class Sam3MultiplexTrackingWithInteractivity(Sam3MultiplexTracking):
         obj_id=None,
         rel_coordinates=True,
     ):
-        if points is not None:
+        if mask is not None:
+            assert text_str is None and boxes_xywh is None and points is None, (
+                "When mask is provided, text_str, boxes_xywh, and points must be None."
+            )
+            assert obj_id is not None, (
+                "When mask is provided, obj_id must be provided."
+            )
+            return self.add_sam2_new_mask(
+                inference_state,
+                frame_idx,
+                obj_id=obj_id,
+                mask=mask,
+            )
+        elif points is not None:
             # SAM2 instance prompts
             assert text_str is None and boxes_xywh is None, (
                 "When points are provided, text_str and boxes_xywh must be None."
@@ -2735,6 +2750,255 @@ class Sam3MultiplexTrackingWithInteractivity(Sam3MultiplexTracking):
                 )
             finally:
                 self.use_batched_grounding = _orig_batched
+
+    @torch.inference_mode()
+    def add_sam2_new_mask(
+        self,
+        inference_state,
+        frame_idx,
+        obj_id,
+        mask,
+    ):
+        """Add or refine an object in SAM 3.1 using a binary mask on a frame."""
+        assert obj_id is not None, "obj_id must be provided to add a mask"
+        tracker_metadata = inference_state["tracker_metadata"]
+        if tracker_metadata == {}:
+            tracker_metadata.update(self._initialize_metadata())
+
+        obj_rank = self._get_gpu_id_by_obj_id(inference_state, obj_id)
+
+        self._prepare_backbone_feats(inference_state, frame_idx, reverse=False)
+
+        object_has_been_refined = self._has_object_been_refined(inference_state, obj_id)
+        if (
+            obj_rank is not None
+            and self.use_stateless_refinement
+            and not object_has_been_refined
+        ):
+            logger.info(
+                f"[rank={self.rank}] Removing object {obj_id} before mask refinement."
+            )
+            self.remove_object(inference_state, obj_id, is_user_action=False)
+            obj_rank = None
+        elif obj_rank is not None and not object_has_been_refined:
+            if self.rank == obj_rank and not self.tracker.per_obj_inference:
+                tracker_states = self._get_sam2_inference_states_by_obj_ids(
+                    inference_state, [obj_id]
+                )
+                assert len(tracker_states) == 1
+                sam2_state = tracker_states[0]
+                if len(sam2_state["obj_ids"]) > 1:
+                    logger.info(
+                        f"[rank={self.rank}] Extracting object {obj_id} into singleton inference state."
+                    )
+                    self._extract_object_to_singleton_state(
+                        inference_state, obj_id, obj_rank
+                    )
+
+        if obj_rank is None:
+            num_prev_obj = np.sum(tracker_metadata["num_obj_per_gpu"])
+            if num_prev_obj >= self.max_num_objects:
+                logger.warning(
+                    f"add_sam2_new_mask: cannot add a new object as we are already tracking {num_prev_obj=} "
+                    f"masklets (under {self.max_num_objects=})"
+                )
+                return frame_idx, None
+
+            new_det_gpu_ids = self._assign_new_det_to_gpus(
+                new_det_num=1,
+                prev_workload_per_gpu=tracker_metadata["num_obj_per_gpu"],
+            )
+            obj_rank = new_det_gpu_ids[0]
+
+            if self.rank == obj_rank:
+                if self.tracker.per_obj_inference:
+                    sam2_state = inference_state["sam2_inference_states"][0]
+                else:
+                    sam2_state = self._init_new_sam2_state(inference_state)
+                    inference_state["sam2_inference_states"].append(sam2_state)
+
+            tracker_metadata["obj_ids_per_gpu"][obj_rank] = np.concatenate(
+                [
+                    tracker_metadata["obj_ids_per_gpu"][obj_rank],
+                    np.array([obj_id], dtype=np.int64),
+                ]
+            )
+            tracker_metadata["num_obj_per_gpu"][obj_rank] = len(
+                tracker_metadata["obj_ids_per_gpu"][obj_rank]
+            )
+            tracker_metadata["obj_ids_all_gpu"] = np.concatenate(
+                tracker_metadata["obj_ids_per_gpu"]
+            )
+            tracker_metadata["max_obj_id"] = max(tracker_metadata["max_obj_id"], obj_id)
+
+            logger.info(
+                f"[rank={self.rank}] Adding new object with id {obj_id} at frame {frame_idx} from mask."
+            )
+            self.add_action_history(
+                inference_state, "add", frame_idx=frame_idx, obj_ids=[obj_id]
+            )
+        else:
+            if self.rank == obj_rank:
+                tracker_states = self._get_sam2_inference_states_by_obj_ids(
+                    inference_state, [obj_id]
+                )
+                assert len(tracker_states) == 1, (
+                    f"[rank={self.rank}] Multiple SAM2 inference states found for the same object id."
+                )
+                sam2_state = tracker_states[0]
+
+            logger.info(
+                f"[rank={self.rank}] Refining existing object with id {obj_id} at frame {frame_idx} from mask."
+            )
+            self.add_action_history(
+                inference_state, "refine", frame_idx=frame_idx, obj_ids=[obj_id]
+            )
+
+        tracker_metadata["obj_id_to_score"][obj_id] = 1.0
+        tracker_metadata["obj_id_to_sam2_score_frame_wise"][frame_idx][obj_id] = (
+            torch.tensor(1.0, dtype=torch.float32, device=self.device)
+        )
+
+        if self.rank == 0:
+            rank0_metadata = tracker_metadata.get("rank0_metadata", {})
+
+            if "removed_obj_ids" in rank0_metadata:
+                rank0_metadata["removed_obj_ids"].discard(obj_id)
+
+            if "suppressed_obj_ids" in rank0_metadata:
+                for frame_id in rank0_metadata["suppressed_obj_ids"]:
+                    rank0_metadata["suppressed_obj_ids"][frame_id].discard(obj_id)
+
+            if "masklet_confirmation" in rank0_metadata:
+                obj_ids_all_gpu = tracker_metadata["obj_ids_all_gpu"]
+                obj_indices = np.where(obj_ids_all_gpu == obj_id)[0]
+                if len(obj_indices) > 0:
+                    obj_idx = obj_indices[0]
+                    if obj_idx < len(rank0_metadata["masklet_confirmation"]["status"]):
+                        rank0_metadata["masklet_confirmation"]["status"][obj_idx] = 1
+                        rank0_metadata["masklet_confirmation"]["consecutive_det_num"][
+                            obj_idx
+                        ] = self.masklet_confirmation_consecutive_det_thresh
+
+        obj_ids = []
+        video_res_masks = None
+        if self.rank == obj_rank:
+            if not isinstance(mask, torch.Tensor):
+                mask = torch.as_tensor(mask, dtype=torch.float32)
+            mask = mask.to(self.device)
+            if mask.dim() == 3 and mask.shape[0] == 1:
+                mask = mask.squeeze(0)
+            assert mask.dim() == 2, "mask must have shape (H, W)"
+
+            if self.is_multiplex or self.is_multiplex_dynamic:
+                frame_idx, obj_ids, low_res_masks, video_res_masks = (
+                    self.tracker.add_new_masks(
+                        inference_state=sam2_state,
+                        frame_idx=frame_idx,
+                        obj_ids=[obj_id],
+                        masks=mask.unsqueeze(0),
+                    )
+                )
+            else:
+                frame_idx, obj_ids, low_res_masks, video_res_masks = (
+                    self.tracker.add_new_mask(
+                        sam2_state,
+                        frame_idx,
+                        obj_id,
+                        mask,
+                    )
+                )
+
+            if video_res_masks is not None and len(video_res_masks) > 0:
+                video_res_masks = fill_holes_in_mask_scores(
+                    video_res_masks,
+                    fill_hole_area=self.fill_hole_area,
+                    sprinkle_removal_area=self.sprinkle_removal_area,
+                    fill_holes=True,
+                    remove_sprinkles=True,
+                )
+
+            for _obj_idx in list(sam2_state["mask_inputs_per_obj"].keys()):
+                _point_frames = set(
+                    sam2_state["point_inputs_per_obj"].get(_obj_idx, {}).keys()
+                )
+                _mask_only_frames = [
+                    f
+                    for f in list(sam2_state["mask_inputs_per_obj"][_obj_idx].keys())
+                    if f not in _point_frames and f != frame_idx
+                ]
+                for f in _mask_only_frames:
+                    sam2_state["mask_inputs_per_obj"][_obj_idx].pop(f, None)
+
+            _input_frames = set()
+            for _oi in sam2_state["point_inputs_per_obj"]:
+                _input_frames.update(sam2_state["point_inputs_per_obj"][_oi].keys())
+            for _oi in sam2_state["mask_inputs_per_obj"]:
+                _input_frames.update(sam2_state["mask_inputs_per_obj"][_oi].keys())
+            _temp_frames = set()
+            for _obj_temp in sam2_state["temp_output_dict_per_obj"].values():
+                _temp_frames.update(_obj_temp["cond_frame_outputs"].keys())
+                _temp_frames.update(_obj_temp["non_cond_frame_outputs"].keys())
+            _prev_frames = _input_frames - _temp_frames
+            _cond = set()
+            _non_cond = set()
+            for f in _prev_frames:
+                if f in sam2_state["output_dict"].get("cond_frame_outputs", {}):
+                    _cond.add(f)
+                else:
+                    _non_cond.add(f)
+            sam2_state["consolidated_frame_inds"] = {
+                "cond_frame_outputs": _cond,
+                "non_cond_frame_outputs": _non_cond,
+            }
+            self.tracker.propagate_in_video_preflight(sam2_state, run_mem_encoder=True)
+            if not inference_state["is_image_only"]:
+                self.clear_detector_added_cond_frame_in_sam2(
+                    sam2_state, obj_id, frame_idx
+                )
+
+        if self.rank == obj_rank and len(obj_ids) > 0:
+            new_mask_data = (video_res_masks[obj_ids.index(obj_id)] > 0.0).to(
+                torch.bool
+            )
+        else:
+            new_mask_data = None
+
+        if self.world_size > 1:
+            data_list = [new_mask_data]
+            self.broadcast_python_obj_cpu(data_list, src=obj_rank)
+            new_mask_data = data_list[0]
+
+        if self.rank == 0:
+            obj_id_to_mask = self._build_sam2_output(
+                inference_state,
+                frame_idx,
+                {obj_id: new_mask_data} if new_mask_data is not None else None,
+            )
+            obj_id_to_score = tracker_metadata["obj_id_to_score"]
+            suppressed_obj_ids = tracker_metadata["rank0_metadata"][
+                "suppressed_obj_ids"
+            ][frame_idx]
+            obj_id_to_sam2_score = tracker_metadata["obj_id_to_sam2_score_frame_wise"][
+                frame_idx
+            ]
+
+            out = {
+                "obj_id_to_mask": obj_id_to_mask,
+                "obj_id_to_score": obj_id_to_score,
+                "obj_id_to_sam2_score": obj_id_to_sam2_score,
+            }
+            self._cache_frame_outputs(
+                inference_state,
+                frame_idx,
+                obj_id_to_mask,
+                suppressed_obj_ids=suppressed_obj_ids,
+            )
+            return frame_idx, self._postprocess_output(
+                inference_state, out, suppressed_obj_ids=suppressed_obj_ids
+            )
+        else:
+            return frame_idx, None
 
     @torch.inference_mode()
     def add_sam2_new_points(
@@ -2905,14 +3169,24 @@ class Sam3MultiplexTrackingWithInteractivity(Sam3MultiplexTracking):
                 self.tracker.clear_all_points_in_frame(
                     sam2_state, frame_idx, obj_id, need_output=False
                 )
-                frame_idx, obj_ids, low_res_masks, video_res_masks = (
-                    self.tracker.add_new_mask(
-                        sam2_state,
-                        frame_idx,
-                        obj_id,
-                        mask_input,
+                if self.is_multiplex or self.is_multiplex_dynamic:
+                    frame_idx, obj_ids, low_res_masks, video_res_masks = (
+                        self.tracker.add_new_masks(
+                            inference_state=sam2_state,
+                            frame_idx=frame_idx,
+                            obj_ids=[obj_id],
+                            masks=mask_input.unsqueeze(0),
+                        )
                     )
-                )
+                else:
+                    frame_idx, obj_ids, low_res_masks, video_res_masks = (
+                        self.tracker.add_new_mask(
+                            sam2_state,
+                            frame_idx,
+                            obj_id,
+                            mask_input,
+                        )
+                    )
             else:
                 frame_idx, obj_ids, low_res_masks, video_res_masks = (
                     self.tracker.add_new_points(
@@ -3133,6 +3407,8 @@ class Sam3MultiplexTrackingWithInteractivity(Sam3MultiplexTracking):
         window = self.refinement_detector_cond_frame_removal_window
         for frame_idx in sam2_state["mask_inputs_per_obj"][obj_idx]:
             if frame_idx not in sam2_state["point_inputs_per_obj"][obj_idx]:
+                if frame_idx == refined_frame_idx:
+                    continue
                 # clear conditioning frames within a window of the refined frame
                 if abs(frame_idx - refined_frame_idx) <= window:
                     mask_only_cond_frame_indices.append(frame_idx)

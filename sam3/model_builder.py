@@ -74,10 +74,12 @@ def _create_position_encoding(precompute_resolution=None):
     )
 
 
-def _create_vit_backbone(compile_mode=None, use_fa3=False, use_rope_real=False):
+def _create_vit_backbone(
+    img_size=1008, compile_mode=None, use_fa3=False, use_rope_real=False
+):
     """Create ViT backbone for visual feature extraction."""
     return ViT(
-        img_size=1008,
+        img_size=img_size,
         pretrain_img_size=336,
         patch_size=14,
         embed_dim=1024,
@@ -341,20 +343,24 @@ def _create_sam3_model(
     return model
 
 
-def _create_tracker_maskmem_backbone():
+def _create_tracker_maskmem_backbone(image_size=1008):
     """Create the SAM3 Tracker memory encoder."""
+    input_mask_size = (image_size // 14) * 16
     # Position encoding for mask memory backbone
     position_encoding = PositionEmbeddingSine(
         num_pos_feats=64,
         normalize=True,
         scale=None,
         temperature=10000,
-        precompute_resolution=1008,
+        precompute_resolution=image_size,
     )
 
     # Mask processing components
     mask_downsampler = SimpleMaskDownSampler(
-        kernel_size=3, stride=2, padding=1, interpol_size=[1152, 1152]
+        kernel_size=3,
+        stride=2,
+        padding=1,
+        interpol_size=[input_mask_size, input_mask_size],
     )
 
     cx_block_layer = CXBlock(
@@ -820,21 +826,22 @@ def build_sam3_video_predictor(*model_args, gpus_to_use=None, **model_kwargs):
     )
 
 
-def _create_multiplex_maskmem_backbone(multiplex_count=16):
+def _create_multiplex_maskmem_backbone(multiplex_count=16, image_size=1008):
     """Create the multiplex memory encoder with per-object mask channels."""
+    input_mask_size = (image_size // 14) * 16
     position_encoding = PositionEmbeddingSine(
         num_pos_feats=256,
         normalize=True,
         scale=None,
         temperature=10000,
-        precompute_resolution=1008,
+        precompute_resolution=image_size,
     )
 
     mask_downsampler = SimpleMaskDownSampler(
         kernel_size=3,
         stride=2,
         padding=1,
-        interpol_size=[1152, 1152],
+        interpol_size=[input_mask_size, input_mask_size],
         multiplex_count=multiplex_count,
         starting_out_chan=4,
         input_channel_multiplier=2,
@@ -860,14 +867,16 @@ def _create_multiplex_maskmem_backbone(multiplex_count=16):
     return maskmem_backbone
 
 
-def _create_multiplex_transformer(use_fa3=False, use_rope_real=False):
+def _create_multiplex_transformer(
+    feat_size=72, use_fa3=False, use_rope_real=False
+):
     """Create the decoupled transformer for multiplex memory attention."""
     self_attention_rope = SimpleRoPEAttention(
         d_model=256,
         num_heads=8,
         dropout_p=0.1,
         rope_theta=10000.0,
-        feat_sizes=[72, 72],
+        feat_sizes=[feat_size, feat_size],
         use_fa3=use_fa3,
         use_rope_real=use_rope_real,
     )
@@ -877,7 +886,7 @@ def _create_multiplex_transformer(use_fa3=False, use_rope_real=False):
         num_heads=8,
         dropout_p=0.1,
         rope_theta=10000.0,
-        feat_sizes=[72, 72],
+        feat_sizes=[feat_size, feat_size],
         rope_k_repeat=True,
         use_fa3=use_fa3,
         use_rope_real=use_rope_real,
@@ -918,12 +927,15 @@ def _create_multiplex_transformer(use_fa3=False, use_rope_real=False):
 
 
 def _create_multiplex_tri_backbone(
-    compile_mode=None, use_fa3=False, use_rope_real=False
+    image_size=1008, compile_mode=None, use_fa3=False, use_rope_real=False
 ):
     """Create the TriHead vision backbone for multiplex model."""
-    position_encoding = _create_position_encoding(precompute_resolution=1008)
+    position_encoding = _create_position_encoding(precompute_resolution=image_size)
     vit_backbone = _create_vit_backbone(
-        compile_mode=compile_mode, use_fa3=use_fa3, use_rope_real=use_rope_real
+        img_size=image_size,
+        compile_mode=compile_mode,
+        use_fa3=use_fa3,
+        use_rope_real=use_rope_real,
     )
     tri_neck = Sam3TriViTDetNeck(
         trunk=vit_backbone,
@@ -938,6 +950,7 @@ def build_sam3_multiplex_video_model(
     checkpoint_path: Optional[str] = None,
     load_from_HF=True,
     multiplex_count: int = 16,
+    image_size: int = 1008,
     use_fa3: bool = False,
     use_rope_real: bool = False,
     strict_state_dict_loading: bool = True,
@@ -950,6 +963,7 @@ def build_sam3_multiplex_video_model(
     Args:
         checkpoint_path: Optional path to checkpoint file
         multiplex_count: Number of objects per multiplex bucket
+        image_size: Internal square resize used for video frames
         use_fa3: Whether to use FlashAttention 3
         use_rope_real: Whether to use real-valued RoPE (for compile compat)
         strict_state_dict_loading: Whether to use strict state dict loading
@@ -960,14 +974,23 @@ def build_sam3_multiplex_video_model(
         VideoTrackingDynamicMultiplex: The instantiated multiplex tracking model
     """
     # Build multiplex-specific components
+    if image_size % 14 != 0:
+        raise ValueError(
+            f"image_size must be divisible by 14 for the ViT patch size; got {image_size}"
+        )
+    feat_size = image_size // 14
     maskmem_backbone = _create_multiplex_maskmem_backbone(
-        multiplex_count=multiplex_count
+        multiplex_count=multiplex_count,
+        image_size=image_size,
     )
     transformer = _create_multiplex_transformer(
-        use_fa3=use_fa3, use_rope_real=use_rope_real
+        feat_size=feat_size, use_fa3=use_fa3, use_rope_real=use_rope_real
     )
     tri_neck = _create_multiplex_tri_backbone(
-        compile_mode="max-autotune" if compile else None
+        image_size=image_size,
+        compile_mode="max-autotune" if compile else None,
+        use_fa3=use_fa3,
+        use_rope_real=use_rope_real,
     )
     backbone = TriHeadVisionOnly(
         visual=tri_neck,
@@ -987,7 +1010,7 @@ def build_sam3_multiplex_video_model(
         transformer=transformer,
         maskmem_backbone=maskmem_backbone,
         multiplex_controller=multiplex_controller,
-        image_size=1008,
+        image_size=image_size,
         backbone_stride=14,
         num_maskmem=7,
         # Multiplex-specific settings
@@ -1072,6 +1095,7 @@ def build_sam3_multiplex_video_predictor(
     bpe_path: Optional[str] = None,
     max_num_objects: int = 16,
     multiplex_count: int = 16,
+    image_size: int = 1008,
     use_fa3: bool = True,
     use_rope_real: bool = True,
     compile: bool = False,
@@ -1079,6 +1103,9 @@ def build_sam3_multiplex_video_predictor(
     session_expiration_sec: int = 1200,
     default_output_prob_thresh: float = 0.5,
     async_loading_frames: bool = True,
+    fail_on_large_mismatch: bool = True,
+    max_allowed_missing_keys: int = 128,
+    max_allowed_unexpected_keys: int = 32,
 ):
     """
     Build a fully-initialized Sam3MultiplexVideoPredictor.
@@ -1093,6 +1120,7 @@ def build_sam3_multiplex_video_predictor(
         bpe_path: Path to the BPE tokenizer vocabulary
         max_num_objects: Maximum number of tracked objects
         multiplex_count: Number of objects per multiplex bucket
+        image_size: Internal square resize used for video frames
         use_fa3: Whether to use FlashAttention 3
         use_rope_real: Whether to use real-valued RoPE (for compile compat)
         compile: Whether to enable torch.compile on model components
@@ -1100,6 +1128,9 @@ def build_sam3_multiplex_video_predictor(
         session_expiration_sec: Session expiration timeout in seconds
         default_output_prob_thresh: Default probability threshold for output masks
         async_loading_frames: Whether to load frames asynchronously
+        fail_on_large_mismatch: Whether to raise if the final checkpoint/model mismatch is too large
+        max_allowed_missing_keys: Maximum tolerated final missing keys before raising
+        max_allowed_unexpected_keys: Maximum tolerated final unexpected keys before raising
 
     Returns:
         Sam3MultiplexVideoPredictor: The fully-initialized predictor
@@ -1118,9 +1149,10 @@ def build_sam3_multiplex_video_predictor(
 
     # Build tracker
     tracker_model = build_sam3_multiplex_video_model(
-        checkpoint_path=checkpoint_path,
+        checkpoint_path=None,
         load_from_HF=False,
         multiplex_count=multiplex_count,
+        image_size=image_size,
         use_fa3=use_fa3,
         use_rope_real=use_rope_real,
         compile=False,
@@ -1139,7 +1171,10 @@ def build_sam3_multiplex_video_predictor(
 
     # Build detector
     tri_neck = _create_multiplex_tri_backbone(
-        compile_mode=None, use_fa3=use_fa3, use_rope_real=use_rope_real
+        image_size=image_size,
+        compile_mode=None,
+        use_fa3=use_fa3,
+        use_rope_real=use_rope_real,
     )
     text_encoder = _create_text_encoder(bpe_path)
     backbone = SAM3VLBackboneTri(scalp=0, visual=tri_neck, text=text_encoder)
@@ -1191,7 +1226,7 @@ def build_sam3_multiplex_video_predictor(
         max_num_kboxes=0,
         sprinkle_removal_area=0,
         is_multiplex=True,
-        image_size=1008,
+        image_size=image_size,
         image_mean=(0.5, 0.5, 0.5),
         image_std=(0.5, 0.5, 0.5),
         compile_model=compile,
@@ -1219,12 +1254,57 @@ def build_sam3_multiplex_video_predictor(
                     new_k = "tracker." + k[len("sam2_predictor.") :]
                 remapped_ckpt[new_k] = v
             ckpt = remapped_ckpt
+        # RoPE frequency buffers are derived from the configured image size.
+        # When loading a checkpoint trained/saved at a different internal resolution
+        # (for example 1008) into a smaller runtime image_size (for example 560),
+        # these buffers will have shape mismatches and must be regenerated from code.
+        rope_buffer_suffixes = (
+            ".attn.freqs_cis",
+            ".attn.freqs_cis_real",
+            ".attn.freqs_cis_imag",
+        )
+        ckpt = {
+            k: v for k, v in ckpt.items() if not k.endswith(rope_buffer_suffixes)
+        }
+
         missing_keys, unexpected_keys = demo_model.load_state_dict(ckpt, strict=False)
         if missing_keys:
             print(f"Missing keys ({len(missing_keys)}): {missing_keys[:10]}...")
         if unexpected_keys:
             print(
                 f"Unexpected keys ({len(unexpected_keys)}): {unexpected_keys[:10]}..."
+            )
+
+        # Some small residual mismatches are expected across minor code/checkpoint revisions,
+        # especially around derived RoPE buffers. Large mismatches usually indicate the wrong
+        # checkpoint file or an incompatible repo version.
+        ignorable_missing_prefixes = (
+            "detector.backbone.vision_backbone.trunk.blocks.",
+        )
+        ignorable_missing_suffixes = (
+            ".attn.freqs_cis_real",
+            ".attn.freqs_cis_imag",
+        )
+        filtered_missing_keys = [
+            k
+            for k in missing_keys
+            if not (
+                k.startswith(ignorable_missing_prefixes)
+                and k.endswith(ignorable_missing_suffixes)
+            )
+        ]
+
+        if fail_on_large_mismatch and (
+            len(filtered_missing_keys) > max_allowed_missing_keys
+            or len(unexpected_keys) > max_allowed_unexpected_keys
+        ):
+            raise RuntimeError(
+                "Checkpoint/model mismatch is too large for safe inference. "
+                f"checkpoint_path={checkpoint_path!r}, "
+                f"filtered_missing_keys={len(filtered_missing_keys)}, "
+                f"unexpected_keys={len(unexpected_keys)}. "
+                "This usually means the checkpoint file is not the correct "
+                "SAM 3.1 multiplex checkpoint for this repo version."
             )
 
     demo_model.cuda().eval()
