@@ -430,6 +430,33 @@ def main():
         action="store_true",
         help="Enable torch.compile path for faster steady-state inference",
     )
+    parser.add_argument(
+        "--direction",
+        choices=["forward", "backward", "both"],
+        default="forward",
+        help="Propagation direction. 'backward' tracks from seed frame to frame 0. "
+             "'both' runs forward then backward in one call.",
+    )
+    parser.add_argument(
+        "--save-masks",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Save per-frame B&W mask JPEGs to <output-dir>/masks/",
+    )
+    parser.add_argument(
+        "--save-frames-1080",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Save every frame at 1920x1080 to <output-dir>/frames_1080/",
+    )
+    parser.add_argument(
+        "--seed-masks",
+        nargs="*",
+        metavar="FRAME:MASK_PATH",
+        default=[],
+        help="Clean seed masks at specific frames, e.g. --seed-masks 600:mask_600.png 900:mask_900.png. "
+             "These override carry-masks at chunk boundaries, preventing occlusion drift.",
+    )
     args = parser.parse_args()
 
     if not torch.cuda.is_available():
@@ -437,7 +464,13 @@ def main():
 
     overlays_dir = os.path.join(args.output_dir, "overlays")
     overlay_video_path = os.path.join(args.output_dir, "overlay.mp4")
+    masks_dir = os.path.join(args.output_dir, "masks")
+    frames_1080_dir = os.path.join(args.output_dir, "frames_1080")
     sampled_frames_dir = os.path.join(args.output_dir, "sampled_frames")
+    if args.save_masks:
+        os.makedirs(masks_dir, exist_ok=True)
+    if args.save_frames_1080:
+        os.makedirs(frames_1080_dir, exist_ok=True)
     chunk_frames_root = os.path.join(args.output_dir, "chunk_frames")
     use_camera_stream = args.camera_index is not None
     if use_camera_stream and args.chunk_size is None:
@@ -463,6 +496,16 @@ def main():
         image_size=args.image_size,
     )
     seed_mask = torch.from_numpy(load_binary_mask(args.mask))
+
+    # Parse --seed-masks FRAME:PATH pairs into a dict {frame_idx: mask_tensor}
+    checkpoint_masks = {}
+    for entry in (args.seed_masks or []):
+        parts = entry.split(":", 1)
+        if len(parts) != 2:
+            raise ValueError(f"--seed-masks entry must be FRAME:PATH, got: {entry!r}")
+        frame_idx, mask_path = int(parts[0]), parts[1]
+        checkpoint_masks[frame_idx] = torch.from_numpy(load_binary_mask(mask_path))
+        print(f"[seed] checkpoint mask at frame {frame_idx}: {mask_path}")
 
     propagation_start_time = time.perf_counter()
     propagated_frame_count = 0
@@ -607,16 +650,29 @@ def main():
                 if args.end_frame is not None
                 else (source_frame_count - 1 if source_frame_count > 0 else args.frame_index)
             )
-            if end_frame < args.frame_index:
-                raise RuntimeError("--end-frame must be >= --frame-index")
-            if source_frame_count and end_frame >= source_frame_count:
-                raise RuntimeError(
-                    f"--end-frame {end_frame} is outside the video frame range {source_frame_count}"
-                )
+            if args.direction not in ("backward",):
+                if end_frame < args.frame_index:
+                    raise RuntimeError("--end-frame must be >= --frame-index")
+                if source_frame_count and end_frame >= source_frame_count:
+                    raise RuntimeError(
+                        f"--end-frame {end_frame} is outside the video frame range {source_frame_count}"
+                    )
 
-            working_source_indices = list(
-                range(args.frame_index, end_frame + 1, args.frame_stride)
-            )
+            # Build frame index list based on direction
+            if args.direction == "backward":
+                # Reverse: from seed frame down to 0
+                working_source_indices = list(
+                    range(args.frame_index, -1, -args.frame_stride)
+                )
+            elif args.direction == "both":
+                # Forward first, then backward (combined)
+                fwd = list(range(args.frame_index, end_frame + 1, args.frame_stride))
+                bwd = list(range(args.frame_index - args.frame_stride, -1, -args.frame_stride))
+                working_source_indices = fwd + bwd
+            else:
+                working_source_indices = list(
+                    range(args.frame_index, end_frame + 1, args.frame_stride)
+                )
             if args.max_frames is not None:
                 working_source_indices = working_source_indices[: args.max_frames]
             if len(working_source_indices) == 0:
@@ -627,13 +683,19 @@ def main():
             if use_chunking:
                 output_fps = source_fps / args.frame_stride
             elif use_sampled_window:
-                sampled_frame_count = export_sampled_frames(
-                    args.video,
-                    sampled_frames_dir,
-                    start_frame=args.frame_index,
-                    end_frame=end_frame,
-                    frame_stride=args.frame_stride,
-                )
+                existing = sorted(os.listdir(sampled_frames_dir)) if os.path.isdir(sampled_frames_dir) else []
+                expected = len(range(args.frame_index, end_frame + 1, args.frame_stride))
+                if len(existing) == expected:
+                    print(f"[cache] reusing {len(existing)} already-extracted frames in {sampled_frames_dir}")
+                    sampled_frame_count = len(existing)
+                else:
+                    sampled_frame_count = export_sampled_frames(
+                        args.video,
+                        sampled_frames_dir,
+                        start_frame=args.frame_index,
+                        end_frame=end_frame,
+                        frame_stride=args.frame_stride,
+                    )
                 resource_path = sampled_frames_dir
                 seed_frame_index = 0
                 propagate_start_frame_index = 0
@@ -646,7 +708,7 @@ def main():
                 propagate_max_frames = args.max_frames
                 output_fps = source_fps
 
-            if args.save_overlays or args.save_video:
+            if args.save_overlays or args.save_video or args.save_masks or args.save_frames_1080:
                 frame_reader = VideoFrameReader(args.video)
 
             if use_chunking:
@@ -669,6 +731,18 @@ def main():
                     chunk_dir = os.path.join(chunk_frames_root, f"chunk_{chunk_idx:04d}")
                     export_frame_indices(args.video, chunk_dir, chunk_source_indices)
 
+                    # Check if a clean checkpoint mask exists for any frame in this chunk.
+                    # If so, use it instead of carry_masks to avoid occlusion drift.
+                    chunk_checkpoint_mask = None
+                    chunk_checkpoint_local_idx = None
+                    chunk_checkpoint_source_frame = None
+                    for local_idx, src_frame in enumerate(chunk_source_indices):
+                        if src_frame in checkpoint_masks:
+                            chunk_checkpoint_mask = checkpoint_masks[src_frame]
+                            chunk_checkpoint_local_idx = local_idx
+                            chunk_checkpoint_source_frame = src_frame
+                            break
+
                     if chunk_idx == 0:
                         seed_for_chunk = seed_mask
                         seed_local_idx = 0
@@ -680,13 +754,23 @@ def main():
                         seed_local_idx = None
                         seed_for_chunk = None
                         seed_global_working_idx = None
-                        for global_working_idx in range(chunk_start, chunk_end):
-                            mask_to_seed = carry_masks.get(global_working_idx, None)
-                            if mask_to_seed is not None:
-                                seed_local_idx = global_working_idx - chunk_start
-                                seed_for_chunk = mask_to_seed
-                                seed_global_working_idx = global_working_idx
-                                break
+
+                        # Prefer clean checkpoint mask over carry mask
+                        if chunk_checkpoint_mask is not None:
+                            seed_local_idx = chunk_checkpoint_local_idx
+                            seed_for_chunk = chunk_checkpoint_mask
+                            seed_global_working_idx = chunk_start + chunk_checkpoint_local_idx
+                            print(
+                                f"[seed] chunk {chunk_idx}: using checkpoint mask at source frame {chunk_checkpoint_source_frame}"
+                            )
+                        else:
+                            for global_working_idx in range(chunk_start, chunk_end):
+                                mask_to_seed = carry_masks.get(global_working_idx, None)
+                                if mask_to_seed is not None:
+                                    seed_local_idx = global_working_idx - chunk_start
+                                    seed_for_chunk = mask_to_seed
+                                    seed_global_working_idx = global_working_idx
+                                    break
 
                         if seed_for_chunk is None and last_mask_fallback is not None:
                             seed_local_idx = 0
@@ -728,6 +812,25 @@ def main():
                             frame = frame_reader.read(source_frame_idx)
                             if frame is None:
                                 continue
+
+                            name = f"{source_frame_idx:05d}.jpg"
+
+                            # 1080p frame export
+                            if args.save_frames_1080:
+                                fh, fw = frame.shape[:2]
+                                if fw != 1920 or fh != 1080:
+                                    f1080 = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_AREA)
+                                else:
+                                    f1080 = frame
+                                cv2.imwrite(os.path.join(frames_1080_dir, name), f1080,
+                                            [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+                            # B&W mask export
+                            if args.save_masks and obj_mask is not None and obj_mask.any():
+                                m = (obj_mask > 0.5).astype(np.uint8) * 255
+                                m_1080 = cv2.resize(m, (1920, 1080), interpolation=cv2.INTER_NEAREST)
+                                cv2.imwrite(os.path.join(masks_dir, name), m_1080,
+                                            [cv2.IMWRITE_JPEG_QUALITY, 95])
 
                             overlay = frame
                             if obj_mask is not None:
@@ -803,6 +906,25 @@ def main():
                             frame = frame_reader.read(source_frame_idx)
                             if frame is None:
                                 continue
+
+                            name = f"{source_frame_idx:05d}.jpg"
+
+                            # 1080p frame export
+                            if args.save_frames_1080:
+                                fh, fw = frame.shape[:2]
+                                if fw != 1920 or fh != 1080:
+                                    f1080 = cv2.resize(frame, (1920, 1080), interpolation=cv2.INTER_AREA)
+                                else:
+                                    f1080 = frame
+                                cv2.imwrite(os.path.join(frames_1080_dir, name), f1080,
+                                            [cv2.IMWRITE_JPEG_QUALITY, 95])
+
+                            # B&W mask export
+                            if args.save_masks and obj_mask is not None and obj_mask.any():
+                                m = (obj_mask > 0.5).astype(np.uint8) * 255
+                                m_1080 = cv2.resize(m, (1920, 1080), interpolation=cv2.INTER_NEAREST)
+                                cv2.imwrite(os.path.join(masks_dir, name), m_1080,
+                                            [cv2.IMWRITE_JPEG_QUALITY, 95])
 
                             overlay = frame
                             if obj_mask is not None:
